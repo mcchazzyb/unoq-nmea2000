@@ -50,6 +50,20 @@ def test_empty_and_stale():
     assert format_readings(_vessel(), stale=True).startswith("STALE | RPM 2664")
 
 
+def test_fuel_summary_fields_are_appended_when_available():
+    fuel = {"burn_lph": 16.26, "remaining_litres": 88.6, "endurance_h": 5.44, "range_nm": 42.04}
+    s = format_readings(_vessel(), fuel=fuel)
+    assert "Burn 16.3L/h" in s
+    assert "FuelLeft 89L" in s
+    assert "Endurance 5.4h" in s
+    assert "Range 42.0nm" in s
+
+
+def test_missing_or_non_finite_fuel_fields_are_omitted():
+    s = format_readings(_vessel(), fuel={"burn_lph": None, "remaining_litres": float("nan")})
+    assert "Burn" not in s and "FuelLeft" not in s and "Range" not in s
+
+
 def test_schema_has_a_read_notify_text_characteristic_and_no_writable_one():
     chars = {c.name: c for c in GATT_SCHEMA}
     assert chars["readings_text"].properties is CharacteristicProperty.READ_NOTIFY

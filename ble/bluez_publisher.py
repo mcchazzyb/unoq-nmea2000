@@ -250,12 +250,35 @@ class _Characteristic:
         char,
         publisher: MockBLEPublisher,
         require_pairing: bool,
+        bus=None,
     ) -> None:
         self.path = f"{service_path}/char{index:03d}"
         self._char = char
         self._publisher = publisher
         self._require_pairing = require_pairing
         self._notifying = False
+        self._bus = bus
+
+    def emit_value(self, data: bytes) -> None:
+        """Push a GATT notification as a PropertiesChanged signal.
+
+        BlueZ calls StartNotify when a client subscribes, but the
+        application must emit the value changes itself. Without this the
+        client gets only the initial read and then silence.
+        """
+        if self._bus is None:
+            return
+        _Gio, GLib = _gi()
+        self._bus.emit_signal(
+            None,
+            self.path,
+            DBUS_PROP_IFACE,
+            "PropertiesChanged",
+            GLib.Variant(
+                "(sa{sv}as)",
+                (GATT_CHRC_IFACE, {"Value": GLib.Variant("ay", list(data))}, []),
+            ),
+        )
 
     def _read_bytes(self) -> bytes:
         name = self._char.name
@@ -312,6 +335,9 @@ class _Characteristic:
             invocation.return_value(GLib.Variant("(ay)", (list(data),)))
         elif method_name == "StartNotify":
             self._notifying = True
+            # Send the current value immediately; otherwise a subscriber
+            # would wait for the next publish tick.
+            self.emit_value(self._read_bytes())
             invocation.return_value(None)
         elif method_name == "StopNotify":
             self._notifying = False
@@ -349,6 +375,8 @@ class _Characteristic:
             return GLib.Variant("o", self.path.rsplit("/", 1)[0])
         if property_name == "Flags":
             return GLib.Variant("as", self.flags())
+        if property_name == "Value":
+            return GLib.Variant("ay", list(self._read_bytes()))
         return None
 
 
@@ -364,6 +392,7 @@ _CHARACTERISTIC_INTROSPECTION_XML = """
     <property name="UUID" type="s" access="read"/>
     <property name="Service" type="o" access="read"/>
     <property name="Flags" type="as" access="read"/>
+    <property name="Value" type="ay" access="read"/>
   </interface>
 </node>
 """
@@ -449,11 +478,24 @@ class BlueZPublisher:
         self._service_path = "/org/unoq/nmea2000/service0"
         self._adv_path = "/org/unoq/nmea2000/advertisement0"
         self._chars: list[_Characteristic] = []
+        self._last_emit_at: dict[str, float] = {}
 
     # --- BLEPublisher protocol, delegated straight to the wrapped mock -----
 
-    def publish(self, vessel: VesselState, now: float | None = None) -> None:
-        self._mock.publish(vessel, now=now)
+    def publish(self, vessel: VesselState, now: float | None = None, fuel: dict | None = None) -> None:
+        self._mock.publish(vessel, now=now, fuel=fuel)
+        # BlueZ does not poll our characteristics; push a PropertiesChanged
+        # signal for every notifying characteristic the mock just refreshed.
+        # This is what turns publish() into actual over-the-air notifications.
+        for characteristic in self._chars:
+            if not characteristic._notifying:
+                continue
+            name = characteristic._char.name
+            refreshed_at = self._mock.notified_at(name)
+            if refreshed_at <= self._last_emit_at.get(name, 0.0):
+                continue
+            characteristic.emit_value(characteristic._read_bytes())
+            self._last_emit_at[name] = refreshed_at
 
     def schema_version(self) -> int:
         return self._mock.schema_version()
@@ -657,7 +699,7 @@ class BlueZPublisher:
         char_iface_info = char_node_info.interfaces[0]
         for index, char in enumerate(GATT_SCHEMA):
             characteristic = _Characteristic(
-                index, self._service_path, char, self._mock, self.require_pairing
+                index, self._service_path, char, self._mock, self.require_pairing, bus=self._bus
             )
             self._chars.append(characteristic)
             reg_id = self._bus.register_object(
@@ -727,6 +769,7 @@ class BlueZPublisher:
                         "Service": GLib.Variant("o", self._service_path),
                         "Flags": GLib.Variant("as", characteristic.flags()),
                         "Descriptors": GLib.Variant("ao", []),
+                        "Value": GLib.Variant("ay", list(characteristic._read_bytes())),
                     }
                 }
                 logger.info(
@@ -847,7 +890,7 @@ def run_forever(web_api_base_url: str, require_pairing: bool = True) -> None:
             live = _fetch_json(f"{web_api_base_url}/api/v1/live")
             health = _fetch_json(f"{web_api_base_url}/api/v1/health")
             vessel = vessel_state_from_live_json(live)
-            publisher.publish(vessel)
+            publisher.publish(vessel, fuel=live.get("fuel"))
             publisher.update_can_health(can_health_from_health_json(health))
         except (urllib.error.URLError, OSError, ValueError, KeyError):
             logger.exception("bluez_publisher: poll of %s failed; retrying next tick", web_api_base_url)

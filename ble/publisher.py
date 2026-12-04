@@ -206,7 +206,7 @@ class MockBLEPublisher:
 
     # --- publish(): notify-vs-read split (Requirement 13.3, 13.4) ----------
 
-    def publish(self, vessel: VesselState, now: float | None = None) -> None:
+    def publish(self, vessel: VesselState, now: float | None = None, fuel: dict | None = None) -> None:
         """Encode and (rate-limited) notify each live-data characteristic.
         Values are always ENCODED on every call -- `read_*` methods below
         return the latest encoded value even between notifications
@@ -236,7 +236,7 @@ class MockBLEPublisher:
         # entity group, so it is always refreshed (even when every group is empty, to show
         # "(no data yet)" / "STALE (no data)").
         text_state = self._states["readings_text"]
-        text_state.last_value = format_readings_bytes(vessel, self.is_stale(now))
+        text_state.last_value = format_readings_bytes(vessel, self.is_stale(now), fuel)
         if (now - text_state.last_notified_at) >= MIN_NOTIFY_INTERVAL_S:
             text_state.last_notified_at = now
 
