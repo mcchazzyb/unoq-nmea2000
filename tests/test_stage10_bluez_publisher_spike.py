@@ -112,6 +112,39 @@ def test_can_health_from_health_json_maps_connected_flag():
     assert health_connected.termination_on is False
 
 
+def test_publish_emits_notifications_only_when_mock_refreshes():
+    """StartNotify alone does not push data; BlueZPublisher must emit a
+    PropertiesChanged each time the mock refreshes a notifying
+    characteristic, while respecting the mock's 250 ms rate limit."""
+    import types
+
+    from protocol.domain import VesselState
+    import ble.bluez_publisher as m
+
+    class FakeCharacteristic:
+        _notifying = True
+        _char = types.SimpleNamespace(name="readings_text")
+
+        def __init__(self):
+            self.emitted = []
+
+        def _read_bytes(self):
+            return b"RPM 1"
+
+        def emit_value(self, data):
+            self.emitted.append(data)
+
+    publisher = m.BlueZPublisher(require_pairing=False)
+    fake = FakeCharacteristic()
+    publisher._chars = [fake]
+
+    publisher.publish(VesselState(), now=100.0)
+    publisher.publish(VesselState(), now=100.1)  # inside the 250 ms rate limit
+    publisher.publish(VesselState(), now=100.3)
+
+    assert fake.emitted == [b"RPM 1", b"RPM 1"]
+
+
 def test_characteristic_flags_require_encryption_when_pairing_required():
     """Real bug found via a live phone test (Stage 10.3 spike): a connected,
     UNPAIRED phone successfully read a live-data characteristic with no
